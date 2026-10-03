@@ -24,6 +24,7 @@ stm32_status={
 }
 
 voice_event={
+    'move_center':cf.move_center,
     'gesture_begin':cf.gesture_begin,
 }
 

@@ -43,10 +43,19 @@ class ShowManagerNode(Node):
         self.vision_client = self.create_client(SetBool, '/vision/start')
         self.vision_request_pending = False
 
-        # 当前状态属于节点实例，不能使用全局变量保存。
+        #创建机器人错误处理定时器，每20ms检查一次
+        self.error_timer = self.create_timer(0.02, self.check_error)
+
+        # 节点实例状态变量
         self.robot_status = 'WAIT_READY'
 
         self.get_logger().info('show_manager_node open success')
+
+    # 检查机器人状态是否为错误状态
+    def check_error(self):
+        if self.robot_status == 'ERROR':
+            self.get_logger().error('robot status is error')
+            self.stm32_command_publisher.publish(String(data='ROS2_ERROR'))
 
     # 处理stm32命令
     def stm32_command_callback(self, message):

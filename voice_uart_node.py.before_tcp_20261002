@@ -1,0 +1,164 @@
+import socket
+
+import rclpy
+import wiringpi
+from rclpy.node import Node
+from std_msgs.msg import String
+
+
+TCP_HOST = "0.0.0.0"
+TCP_PORT = 5008
+MAX_LINE_BYTES = 512
+
+
+class VoiceUartNode(Node):
+    def __init__(self):
+        super().__init__("voice_uart_node")
+
+        wiringpi.wiringPiSetupSys()
+        self.Serial = wiringpi.serialOpen("/dev/ttyUSB0", 115200)
+        if self.Serial < 0:
+            self.get_logger().error("voice_uart open failed")
+
+        self.receive_buf = bytearray()
+        self.tcp_receive_buf = bytearray()
+        self.tcp_send_buf = bytearray()
+
+        self.tcp_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.tcp_server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.tcp_server.bind((TCP_HOST, TCP_PORT))
+        self.tcp_server.listen(1)
+        self.tcp_server.setblocking(False)
+        self.tcp_client = None
+
+        self.publisher = self.create_publisher(String, "/voice/event", 10)
+        self.timer = self.create_timer(0.02, self.check_io)
+        self.get_logger().info(
+            f"voice_uart open success; TCP server listening on {TCP_PORT}"
+        )
+
+    def check_io(self):
+        """轮询串口和 TCP，并按换行符处理完整文本行。"""
+        self.check_tcp_accept()
+        self.read_tcp()
+        self.read_uart()
+        self.flush_tcp_send()
+
+    def check_tcp_accept(self):
+        if self.tcp_client is not None:
+            return
+
+        try:
+            self.tcp_client, address = self.tcp_server.accept()
+            self.tcp_client.setblocking(False)
+            self.get_logger().info(
+                f"voice TCP client connected: {address[0]}:{address[1]}"
+            )
+        except BlockingIOError:
+            pass
+        except OSError as error:
+            self.get_logger().error(f"voice TCP accept failed: {error}")
+
+    def read_tcp(self):
+        if self.tcp_client is None:
+            return
+
+        try:
+            data = self.tcp_client.recv(1024)
+            if not data:
+                self.close_tcp_client("disconnected")
+                return
+            self.tcp_receive_buf.extend(data)
+        except BlockingIOError:
+            return
+        except OSError as error:
+            self.close_tcp_client(f"receive failed: {error}")
+            return
+
+        while b"\n" in self.tcp_receive_buf:
+            line, _, remainder = self.tcp_receive_buf.partition(b"\n")
+            self.tcp_receive_buf = bytearray(remainder)
+            line = line.rstrip(b"\r")
+
+            if len(line) > MAX_LINE_BYTES:
+                self.get_logger().warning("忽略过长的 TCP 语音串口数据")
+                continue
+            if line and self.Serial >= 0:
+                command = line.decode("utf-8", errors="replace")
+                wiringpi.serialPuts(self.Serial, command + "\n")
+                self.get_logger().info(f"TCP -> voice UART: {command}")
+
+        if len(self.tcp_receive_buf) > MAX_LINE_BYTES:
+            self.tcp_receive_buf.clear()
+            self.get_logger().warning("TCP 语音串口数据超长，已清空接收缓存")
+
+    def read_uart(self):
+        if self.Serial < 0:
+            return
+
+        while wiringpi.serialDataAvail(self.Serial) > 0:
+            value = wiringpi.serialGetchar(self.Serial)
+            if value == ord("\r"):
+                continue
+
+            if value != ord("\n"):
+                self.receive_buf.append(value)
+                if len(self.receive_buf) > MAX_LINE_BYTES:
+                    self.receive_buf.clear()
+                    self.get_logger().warning("语音串口数据超长，已清空接收缓存")
+                continue
+
+            text = self.receive_buf.decode("utf-8", errors="ignore").strip()
+            self.receive_buf.clear()
+            if not text:
+                continue
+
+            message = String()
+            message.data = text
+            self.publisher.publish(message)
+            self.tcp_send_buf.extend((text + "\n").encode("utf-8"))
+            self.get_logger().info(f"voice_uart receive: {text}")
+
+    def flush_tcp_send(self):
+        if self.tcp_client is None or not self.tcp_send_buf:
+            return
+
+        try:
+            sent = self.tcp_client.send(self.tcp_send_buf)
+            del self.tcp_send_buf[:sent]
+        except BlockingIOError:
+            pass
+        except OSError as error:
+            self.close_tcp_client(f"send failed: {error}")
+
+    def close_tcp_client(self, reason):
+        if self.tcp_client is not None:
+            self.tcp_client.close()
+            self.tcp_client = None
+        self.tcp_receive_buf.clear()
+        self.tcp_send_buf.clear()
+        self.get_logger().info(f"voice TCP client {reason}")
+
+    def destroy_node(self):
+        if self.Serial >= 0:
+            wiringpi.serialClose(self.Serial)
+        self.close_tcp_client("closed")
+        self.tcp_server.close()
+        self.get_logger().info("voice_uart closed")
+        super().destroy_node()
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = VoiceUartNode()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

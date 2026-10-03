@@ -19,3 +19,7 @@ def move(param):
 def gesture_begin():
 
     return 'GESTURE'
+
+def move_center():
+
+    return 'MOVE_TO_CENTER'
