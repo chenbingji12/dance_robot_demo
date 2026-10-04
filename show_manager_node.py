@@ -3,8 +3,6 @@ import rclpy
 from rclpy.node import Node
 from std_msgs.msg import String
 from std_srvs.srv import SetBool
-from . import command as cmd
-from .command import GESTURE_COMMANDS
 
 #机器人状态
 ROBOT_STATUS={
@@ -23,6 +21,27 @@ class ShowManagerNode(Node):
 
     def __init__(self):
         super().__init__('show_manager_node')
+
+        # 定义手势识别指令
+        self.GESTURE_COMMANDS = {
+            "open": "gesture:open",
+            "close": "gesture:close",
+            "1": "gesture:1",
+            "2": "gesture:2",
+            "3": "gesture:3",
+            "4": "gesture:4",
+        }
+
+        # 定义stm32命令, 第一个元素1为完全匹配,0为前缀匹配后传参， 第二个元素为回调函数
+        self.stm32_command={
+            'robot has stopped':(1,stop_robot),
+            'speed:':(0,move),
+        }
+
+        self.voice_event={
+            'move_center':move_center,
+            'gesture_begin':gesture_begin,
+        }
 
         #创建STM32命令发布话题，消息类型为String
         self.stm32_command_publisher = self.create_publisher(String, '/stm32/command_publish', 10)
@@ -157,6 +176,63 @@ class ShowManagerNode(Node):
             f'视觉 Service 响应：{response.message}，'
             f'当前状态：{self.robot_status}'
         )
+
+    # 处理stm32命令
+def stm32_command_callback(cmd):
+    for key in stm32_command:
+        # 完全匹配
+        if stm32_command[key][0]==1:
+            if cmd==key:
+                stm32_command[key][1]()
+                break
+        # 前缀匹配后传参
+        elif stm32_command[key][0]==0:
+            if cmd.startswith(key):
+                stm32_command[key][1](cmd[len(key):])
+                break
+        print(f'stm32_command_callback: {cmd}')
+    else:
+        print(f'stm32_command_callback: {cmd} not found')
+
+    # 处理stm32状态
+    def stm32_status_callback(status):
+        if status in stm32_status:
+            stm32_status[status]()
+            print(f'stm32_status_callback: {status}')
+        else:
+            self.get_logger().info(f'stm32_status_callback: {status} not found')
+
+    # 处理语音模块指令
+    def voice_event_callback(event):
+        if event in voice_event:
+            result = voice_event[event]()
+            self.get_logger().info(f'voice_event_callback: {event}')
+            return result
+        else:
+            self.get_logger().info(f'voice_event_callback: {event} not found')
+            return None
+
+    def stop_robot():
+        pass
+    def dancing():
+        pass
+    def move(param):
+    
+        #按空格分割参数
+        parts=param.split()
+
+        v=float(parts[0])
+        w=float(parts[1])
+
+        self.get_logger().info(f'move: {v}, {w}')
+
+    def gesture_begin():
+
+        return 'GESTURE'
+
+    def move_center():
+
+        return 'MOVE_TO_CENTER'
 
     def destroy_node(self):
 
