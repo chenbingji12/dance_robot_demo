@@ -1,3 +1,26 @@
+#重新编译并重启launch文件的命令：
+'''
+cd ~/ros2_ws
+source /opt/ros/lyrical/setup.bash
+colcon build --packages-select dance_robot_demo
+source ~/ros2_ws/install/setup.bash
+'''
+
+'''
+pkill -f 'ros2 launch dance_robot_demo'
+pkill -f '/dance_robot_demo/lib/dance_robot_demo/'
+sleep 2
+'''
+
+'''
+source /opt/ros/lyrical/setup.bash
+source ~/ros2_ws/install/setup.bash
+ros2 launch dance_robot_demo demo.launch.py
+'''
+
+#主控节点，管理舞蹈机器人的状态机。
+import time
+
 import rclpy
 from rclpy.node import Node
 from std_msgs.msg import String
@@ -16,6 +39,14 @@ ROBOT_STATUS = {
     "ERROR": 9,
 }
 
+# 十字点方向统计：机械臂转动后忽略过渡帧的时长，以及判定后延时发送指令。
+CROSS_TRANSITION_IGNORE_SEC = 1.0
+CROSS_TURN_DELAY_SEC = 2.0
+# 判定后发送的转向指令。
+TURN_LEFT_COMMAND = "turn_left:45"
+TURN_RIGHT_COMMAND = "turn_right:45"
+
+
 
 class ShowManagerNode(Node):
     """Manage the DanceRobot show state."""
@@ -25,6 +56,7 @@ class ShowManagerNode(Node):
 
         # 完全匹配使用 1，前缀匹配使用 0。
         self.stm32_commands = {
+            "Turn_Left_Or_Right_Task finish":(1, self.StartMoveToCenter),
             "robot has stopped": (1, self.stop_robot),
             "speed:": (0, self.move),
         }
@@ -58,9 +90,31 @@ class ShowManagerNode(Node):
         self.gesture_subscriber = self.create_subscription(
             String, "/vision/gesture", self.gesture_topic_callback, 10
         )
+        self.cross_subscriber = self.create_subscription(
+            String, "/vision/cross", self.cross_topic_callback, 10
+        )
 
         self.vision_client = self.create_client(SetBool, "/vision/start")
+        self.cross_vision_client = self.create_client(
+            SetBool, "/vision/cross/start"
+        )
         self.vision_request_pending = False
+        self.cross_vision_request_pending = False
+        self.cross_vision_pending_enabled = None
+
+        # 场地中心流程使用的方向统计和定时器。
+        self.cross_window_active = False
+        self.cross_window_start = 0.0
+        self.cross_window_ignore_until = 0.0
+        self.cross_window_counts = {"LEFT": 0, "RIGHT": 0}
+        self.cross_window_last = None
+        self.side1 = None
+        self.side2 = None
+        self.pending_turn_command = None
+        self.turn_arm_to_90 = None
+        self.reset_arm = None
+        self.start_move_to_center = None
+
         self.robot_status = "WAIT_READY"
         self.error_timer = self.create_timer(0.02, self.check_error)
         self.get_logger().info("show_manager_node started")
@@ -129,6 +183,65 @@ class ShowManagerNode(Node):
             return
         self.publish_stm32_command(command)
 
+    def cross_topic_callback(self, message):
+        """统计当前窗口内的十字点方向，少数服从多数。"""
+        result = message.data.strip().upper()
+        if result not in ("LEFT", "RIGHT"):
+            self.get_logger().warning(
+                "unknown cross direction: " + message.data
+            )
+            return
+
+        if not self.cross_window_active:
+            return
+        if time.monotonic() < self.cross_window_ignore_until:
+            return
+
+        self.cross_window_counts[result] += 1
+        self.cross_window_last = result
+
+    def reset_cross_side(self):
+        """清空十字点方向统计。"""
+        self.cross_window_active = False
+        self.cross_window_start = 0.0
+        self.cross_window_ignore_until = 0.0
+        self.cross_window_counts = {"LEFT": 0, "RIGHT": 0}
+        self.cross_window_last = None
+        self.side1 = None
+        self.side2 = None
+        self.pending_turn_command = None
+
+    def start_cross_window(self, ignore_sec=0.0):
+        """开始一个新的方向统计窗口。"""
+        now = time.monotonic()
+        self.cross_window_active = True
+        self.cross_window_start = now
+        self.cross_window_ignore_until = now + max(ignore_sec, 0.0)
+        self.cross_window_counts = {"LEFT": 0, "RIGHT": 0}
+        self.cross_window_last = None
+
+    def finish_cross_window(self, label):
+        """结束当前窗口并按多数结果返回 LEFT / RIGHT，平票取最后一条。"""
+        left = self.cross_window_counts["LEFT"]
+        right = self.cross_window_counts["RIGHT"]
+        last = self.cross_window_last
+        self.cross_window_active = False
+
+        if left == 0 and right == 0:
+            result = None
+        elif left > right:
+            result = "LEFT"
+        elif right > left:
+            result = "RIGHT"
+        else:
+            result = last
+
+        self.get_logger().info(
+            f"十字点窗口 {label}: LEFT={left}, RIGHT={right}, "
+            f"last={last}, result={result}"
+        )
+        return result
+
     def request_vision(self, enabled):
         """异步请求视觉节点启动或停止。"""
         if self.vision_request_pending:
@@ -165,6 +278,61 @@ class ShowManagerNode(Node):
         self.set_status("GESTURE" if enabled else "WAIT_SHOW")
         self.get_logger().info(response.message)
 
+    def request_cross_vision(self, enabled):
+        """异步请求十字点识别启动或停止，服务不可用时返回 False。"""
+        if self.cross_vision_request_pending:
+            # 有请求在飞时记住最新目标，等回调回来再补发。
+            self.cross_vision_pending_enabled = enabled
+            self.get_logger().info(
+                "cross vision request pending, queued: " + str(enabled)
+            )
+            return True
+        if not self.cross_vision_client.wait_for_service(timeout_sec=0.5):
+            self.get_logger().error(
+                "service /vision/cross/start is unavailable"
+            )
+            return False
+
+        request = SetBool.Request()
+        request.data = enabled
+        self.cross_vision_request_pending = True
+        self.cross_vision_pending_enabled = None
+        future = self.cross_vision_client.call_async(request)
+        future.add_done_callback(
+            lambda result: self.cross_vision_response_callback(result, enabled)
+        )
+        return True
+
+    def cross_vision_response_callback(self, future, enabled):
+        """处理十字点视觉 Service 响应。"""
+        self.cross_vision_request_pending = False
+        response = None
+        error = None
+        try:
+            response = future.result()
+        except Exception as exception:
+            error = exception
+
+        if error is not None:
+            self.get_logger().error(
+                "cross vision service failed: " + str(error)
+            )
+            if enabled:
+                self.abort_move_center("十字点识别启动异常")
+        elif not response.success:
+            self.get_logger().error(
+                "cross vision failed: " + response.message
+            )
+            if enabled:
+                self.abort_move_center("十字点识别启动失败")
+        else:
+            self.get_logger().info(response.message)
+
+        queued = self.cross_vision_pending_enabled
+        self.cross_vision_pending_enabled = None
+        if queued is not None and queued != enabled:
+            self.request_cross_vision(queued)
+
     def publish_stm32_command(self, command):
         """发布一条发给 STM32 的命令。"""
         self.stm32_command_publisher.publish(String(data=command))
@@ -194,12 +362,121 @@ class ShowManagerNode(Node):
         """请求启动手势识别。"""
         self.request_vision(True)
 
+    def cancel_timer(self, name):
+        """取消并销毁指定名字的定时器。"""
+        timer = getattr(self, name)
+        if timer is None:
+            return
+        timer.cancel()
+        self.destroy_timer(timer)
+        setattr(self, name, None)
+
+    def cancel_move_center_timers(self):
+        """取消场地中心流程里的全部定时器。"""
+        self.cancel_timer("turn_arm_to_90")
+        self.cancel_timer("reset_arm")
+        self.cancel_timer("start_move_to_center")
+
+    def abort_move_center(self, reason):
+        """中止场地中心流程，停视觉并进入错误状态。"""
+        self.get_logger().error("move_center 中止: " + reason)
+        self.cancel_move_center_timers()
+        self.request_cross_vision(False)
+        self.set_status("ERROR")
+
     def move_center(self):
         """进入场地中心流程。"""
+        self.set_status("SEARCH_CENTER")
+        self.cancel_move_center_timers()
+        self.reset_cross_side()
+        self.start_cross_window()
+        self.publish_stm32_command("set 17 420 1000")
+        self.publish_stm32_command("set 18 380 1000")
+        self.publish_stm32_command("set 20 740 1000")
+        self.turn_arm_to_90 = self.create_timer(
+            5, self.turn_arm_to_90_callback
+        )
+        if not self.request_cross_vision(True):
+            self.cancel_move_center_timers()
+            self.set_status("ERROR")
+            return
         self.set_status("MOVE_TO_CENTER")
-        self.publish_stm32_command("move_center")
+
+    def turn_arm_to_90_callback(self):
+        """5 秒后结算第一侧方向，再让机械臂转到 90° 并开始第二次统计。"""
+        self.cancel_timer("turn_arm_to_90")
+        self.side1 = self.finish_cross_window("1")
+        self.publish_stm32_command("set 17 45 1000")
+        # 机械臂转动期间丢弃过渡帧，稳定后再开始第二次统计。
+        self.start_cross_window(CROSS_TRANSITION_IGNORE_SEC)
+        self.reset_arm = self.create_timer(5, self.reset_arm_callback)
+
+    def reset_arm_callback(self):
+        """5 秒后机械臂回中，结算第二侧方向并判定转向。"""
+        self.cancel_timer("reset_arm")
+        # 机械臂仍在 90°，先结算第二次统计再回中。
+        self.side2 = self.finish_cross_window("2")
+        self.publish_stm32_command("set 17 500 1000")
+        self.publish_stm32_command("set 18 500 1000")
+        self.publish_stm32_command("set 19 500 1000")
+        self.publish_stm32_command("set 20 500 1000")
+        self.request_cross_vision(False)
+        self.evaluate_center_sides()
+
+    def evaluate_center_sides(self):
+        """按两次识别结果决定转向指令，相同或无数据时默认右转。"""
+        side1 = self.side1
+        side2 = self.side2
+        self.get_logger().info(
+            f"场地方向判定: side1={side1}, side2={side2}"
+        )
+
+        if side1 == "LEFT" and side2 == "RIGHT":
+            command = TURN_LEFT_COMMAND
+            reason = "场地在机器人左边"
+        elif side1 == "RIGHT" and side2 == "LEFT":
+            command = TURN_RIGHT_COMMAND
+            reason = "场地在机器人右边"
+        else:
+            command = TURN_RIGHT_COMMAND
+            reason = f"两次方向未构成相反: side1={side1}, side2={side2}"
+
+        self.pending_turn_command = command
+        self.get_logger().info(
+            f"{reason}，将发送 {command}"
+        )
+        self.start_move_to_center = self.create_timer(
+            CROSS_TURN_DELAY_SEC, self.start_move_to_center_callback
+        )
+
+    def start_move_to_center_callback(self):
+        """2 秒后发送转向指令，保持 MOVE_TO_CENTER 状态。"""
+        self.cancel_timer("start_move_to_center")
+        command = self.pending_turn_command
+        self.pending_turn_command = None
+        if command is None:
+            self.get_logger().warning("没有待发送的转向指令")
+            return
+        self.publish_stm32_command(command)
+
+    '''
+    **************************************************************
+    STM32反馈后执行的函数
+    ***********************************************************
+    '''
+
+    def StartMoveToCenter(self):
+        ## STM32反馈转向完成后，发送前进指令，10秒后停止。
+        self.publish_stm32_command("move 0.15 0 1.5")
+        self.move_to_center_timer = self.create_timer(10, self.move_to_center_timeout_callback)
+
+    def move_to_center_timeout_callback(self):
+
+        self.cancel_timer("move_to_center_timer")
+        self.publish_stm32_command("stopmove")
 
     def destroy_node(self):
+        self.cancel_move_center_timers()
         self.get_logger().info("show_manager_node stopped")
         return super().destroy_node()
 

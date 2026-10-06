@@ -9,8 +9,25 @@ from std_srvs.srv import SetBool
 
 
 VISION_PYTHON = "/home/orangepi/Desktop/competition/.venv/bin/python"
-VISION_SCRIPT = "/home/orangepi/Desktop/competition/gesture.py"
-GESTURE_PREFIX = "GESTURE:"
+
+VISION_KINDS = {
+    "gesture": {
+        "script": "/home/orangepi/Desktop/competition/gesture.py",
+        "prefix": "GESTURE:",
+        "topic": "/vision/gesture",
+        "service": "/vision/start",
+        "label": "手势",
+        "args": [],
+    },
+    "cross": {
+        "script": "/home/orangepi/Desktop/competition/xunji.py",
+        "prefix": "CROSS:",
+        "topic": "/vision/cross",
+        "service": "/vision/cross/start",
+        "label": "十字点",
+        "args": ["--no-display"],
+    },
+}
 
 
 class VisionAdapterNode(Node):
@@ -19,56 +36,76 @@ class VisionAdapterNode(Node):
     def __init__(self):
         super().__init__("vision_adapter_node")
 
-        self.gesture_publisher = self.create_publisher(
-            String,
-            "/vision/gesture",
-            10,
-        )
+        self.kinds = {}
+        for name, config in VISION_KINDS.items():
+            kind = dict(config)
+            kind["name"] = name
+            kind["publisher"] = self.create_publisher(String, kind["topic"], 10)
+            self.kinds[name] = kind
+
         self.start_service = self.create_service(
             SetBool,
-            "/vision/start",
-            self.start_callback,
+            VISION_KINDS["gesture"]["service"],
+            lambda request, response: self.start_callback(
+                "gesture", request, response
+            ),
+        )
+        self.cross_start_service = self.create_service(
+            SetBool,
+            VISION_KINDS["cross"]["service"],
+            lambda request, response: self.start_callback(
+                "cross", request, response
+            ),
         )
 
         self.process = None
+        self.process_kind = None
         self.process_lock = threading.Lock()
 
         self.get_logger().info("vision_adapter_node started")
 
-    def start_callback(self, request, response):
-        """根据 Service 请求启动或停止 gesture.py。"""
+    def start_callback(self, kind_name, request, response):
+        """根据 Service 请求启动或停止对应的视觉脚本。"""
+        kind = self.kinds[kind_name]
+
         if request.data:
             with self.process_lock:
-                if self.process is not None and self.process.poll() is None:
+                if (
+                    self.process is not None
+                    and self.process.poll() is None
+                    and self.process_kind == kind_name
+                ):
                     response.success = True
-                    response.message = "vision already running"
+                    response.message = kind["label"] + "识别已在运行"
                     return response
 
+                self._stop_process_locked()
+
                 try:
-                    self._start_process_locked()
+                    self._start_process_locked(kind)
                 except Exception as error:
                     response.success = False
-                    response.message = f"vision start failed: {error}"
+                    response.message = kind["label"] + "启动失败: " + str(error)
                     self.get_logger().error(response.message)
                     return response
 
             response.success = True
-            response.message = "vision started"
-            self.get_logger().info("已启动视觉识别程序")
+            response.message = kind["label"] + "识别已启动"
+            self.get_logger().info("已启动" + kind["label"] + "识别程序")
             return response
 
         self._stop_process()
         response.success = True
-        response.message = "vision stopped"
-        self.get_logger().info("已停止视觉识别程序")
+        response.message = kind["label"] + "识别已停止"
+        self.get_logger().info("已停止" + kind["label"] + "识别程序")
         return response
 
-    def _start_process_locked(self):
+    def _start_process_locked(self, kind):
         """在持有 process_lock 时启动视觉子进程。"""
         if not os.path.isfile(VISION_PYTHON):
-            raise FileNotFoundError(f"找不到虚拟环境 Python：{VISION_PYTHON}")
-        if not os.path.isfile(VISION_SCRIPT):
-            raise FileNotFoundError(f"找不到视觉脚本：{VISION_SCRIPT}")
+            raise FileNotFoundError("找不到虚拟环境 Python：" + VISION_PYTHON)
+        if not os.path.isfile(kind["script"]):
+            raise FileNotFoundError("找不到视觉脚本：" + kind["script"])
 
         environment = os.environ.copy()
         environment["PYTHONUNBUFFERED"] = "1"
@@ -76,8 +113,8 @@ class VisionAdapterNode(Node):
         environment["PULSE_SERVER"] = "unix:/run/user/1000/pulse/native"
 
         process = subprocess.Popen(
-            [VISION_PYTHON, VISION_SCRIPT],
-            cwd=os.path.dirname(VISION_SCRIPT),
+            [VISION_PYTHON, kind["script"], *kind["args"]],
+            cwd=os.path.dirname(kind["script"]),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -88,35 +125,37 @@ class VisionAdapterNode(Node):
             env=environment,
         )
         self.process = process
+        self.process_kind = kind["name"]
 
         threading.Thread(
             target=self._read_stdout,
-            args=(process,),
+            args=(process, kind),
             daemon=True,
         ).start()
         threading.Thread(
             target=self._read_stderr,
-            args=(process,),
+            args=(process, kind),
             daemon=True,
         ).start()
 
-    def _read_stdout(self, process):
-        """读取视觉脚本的标准输出，只处理 GESTURE: 协议行。"""
+    def _read_stdout(self, process, kind):
+        """读取视觉脚本的标准输出，只处理对应前缀的协议行。"""
+        prefix = kind["prefix"]
         try:
             for line in process.stdout:
                 line = line.strip()
-                if not line.startswith(GESTURE_PREFIX):
+                if not line.startswith(prefix):
                     continue
 
-                gesture = line[len(GESTURE_PREFIX):].strip()
-                if not gesture:
-                    self.get_logger().warning("收到空的手势结果，已忽略")
+                result = line[len(prefix):].strip()
+                if not result:
+                    self.get_logger().warning("收到空的视觉结果，已忽略")
                     continue
 
                 message = String()
-                message.data = gesture
-                self.gesture_publisher.publish(message)
-                self.get_logger().info(f"发布视觉结果：{gesture}")
+                message.data = result
+                kind["publisher"].publish(message)
+                self.get_logger().info("发布视觉结果：" + result)
         finally:
             if process.stdout is not None:
                 process.stdout.close()
@@ -124,20 +163,22 @@ class VisionAdapterNode(Node):
             with self.process_lock:
                 if self.process is process:
                     self.process = None
+                    self.process_kind = None
             if return_code == 0:
-                self.get_logger().info("视觉程序已正常退出")
+                self.get_logger().info(kind["label"] + "识别程序已正常退出")
             else:
                 self.get_logger().error(
-                    f"视觉程序异常退出，返回码：{return_code}"
+                    kind["label"] + "识别程序异常退出，返回码：" + str(return_code)
                 )
 
-    def _read_stderr(self, process):
-        """把视觉脚本的普通日志转发到 ROS2 日志，不发布为手势。"""
+    def _read_stderr(self, process, kind):
+        """把视觉脚本的普通日志转发到 ROS2 日志，不发布为识别结果。"""
+        label = kind["label"]
         try:
             for line in process.stderr:
                 line = line.strip()
                 if line:
-                    self.get_logger().info(f"[gesture] {line}")
+                    self.get_logger().info("[" + label + "] " + line)
         finally:
             if process.stderr is not None:
                 process.stderr.close()
@@ -145,8 +186,13 @@ class VisionAdapterNode(Node):
     def _stop_process(self):
         """停止视觉子进程，确保摄像头能够释放。"""
         with self.process_lock:
-            process = self.process
-            self.process = None
+            self._stop_process_locked()
+
+    def _stop_process_locked(self):
+        """在持有 process_lock 时停止视觉子进程。"""
+        process = self.process
+        self.process = None
+        self.process_kind = None
 
         if process is None or process.poll() is not None:
             return

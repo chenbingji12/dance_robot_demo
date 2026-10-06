@@ -1,0 +1,465 @@
+#重新编译并重启launch文件的命令：
+'''
+cd ~/ros2_ws
+source /opt/ros/lyrical/setup.bash
+colcon build --packages-select dance_robot_demo
+source ~/ros2_ws/install/setup.bash
+'''
+
+'''
+pkill -f 'ros2 launch dance_robot_demo'
+pkill -f '/dance_robot_demo/lib/dance_robot_demo/'
+sleep 2
+'''
+
+'''
+source /opt/ros/lyrical/setup.bash
+source ~/ros2_ws/install/setup.bash
+ros2 launch dance_robot_demo demo.launch.py
+'''
+
+#主控节点，管理舞蹈机器人的状态机。
+import time
+
+import rclpy
+from rclpy.node import Node
+from std_msgs.msg import String
+from std_srvs.srv import SetBool
+
+ROBOT_STATUS = {
+    "WAIT_READY": 0,
+    "READY": 1,
+    "SEARCH_CENTER": 2,
+    "MOVE_TO_CENTER": 3,
+    "WAIT_SHOW": 4,
+    "GESTURE": 5,
+    "MUSIC_RECOGNITION": 6,
+    "DANCE": 7,
+    "END": 8,
+    "ERROR": 9,
+}
+
+# 十字点方向稳定判据：连续收到相同方向的次数，以及方向的有效时长。
+CROSS_CONFIRM_COUNT = 2
+CROSS_SIDE_TIMEOUT = 1.5
+
+
+
+class ShowManagerNode(Node):
+    """Manage the DanceRobot show state."""
+
+    def __init__(self):
+        super().__init__("show_manager_node")
+
+        # 完全匹配使用 1，前缀匹配使用 0。
+        self.stm32_commands = {
+            "robot has stopped": (1, self.stop_robot),
+            "speed:": (0, self.move),
+        }
+
+        self.voice_events = {
+            "move_center": self.move_center,
+            "gesture_begin": self.gesture_begin,
+        }
+
+        self.gesture_commands = {
+            "open": "gesture:open",
+            "close": "gesture:close",
+            "1": "gesture:1",
+            "2": "gesture:2",
+            "3": "gesture:3",
+            "4": "gesture:4",
+        }
+
+        self.stm32_command_publisher = self.create_publisher(
+            String, "/stm32/command_publish", 10
+        )
+        self.stm32_command_subscriber = self.create_subscription(
+            String,
+            "/stm32/command_receive",
+            self.stm32_command_callback,
+            10,
+        )
+        self.voice_event_subscriber = self.create_subscription(
+            String, "/voice/event", self.voice_event_callback, 10
+        )
+        self.gesture_subscriber = self.create_subscription(
+            String, "/vision/gesture", self.gesture_topic_callback, 10
+        )
+        self.cross_subscriber = self.create_subscription(
+            String, "/vision/cross", self.cross_topic_callback, 10
+        )
+
+        self.vision_client = self.create_client(SetBool, "/vision/start")
+        self.cross_vision_client = self.create_client(
+            SetBool, "/vision/cross/start"
+        )
+        self.vision_request_pending = False
+        self.cross_vision_request_pending = False
+        self.cross_vision_pending_enabled = None
+
+        # 场地中心流程使用的方向缓存和定时器。
+        self.cross_candidate = None
+        self.cross_candidate_count = 0
+        self.cross_side = None
+        self.cross_side_time = 0.0
+        self.side1 = None
+        self.side2 = None
+        self.turn_arm_to_90 = None
+        self.reset_arm = None
+        self.start_move_to_center = None
+
+        self.robot_status = "WAIT_READY"
+        self.error_timer = self.create_timer(0.02, self.check_error)
+        self.get_logger().info("show_manager_node started")
+
+    def set_status(self, status):
+        """统一修改机器人状态。"""
+        if status not in ROBOT_STATUS:
+            self.get_logger().error("unknown robot status: " + status)
+            self.robot_status = "ERROR"
+            return
+        if self.robot_status != status:
+            self.get_logger().info(
+                "status: " + self.robot_status + " -> " + status
+            )
+            self.robot_status = status
+
+    def check_error(self):
+        """错误状态下通知 STM32。"""
+        if self.robot_status == "ERROR":
+            self.publish_stm32_command("ROS2_ERROR")
+
+    def stm32_command_callback(self, message):
+        """处理 STM32 返回的字符串。"""
+        command = message.data.strip()
+        handler = self.find_command_handler(command)
+        if handler is None:
+            self.get_logger().warning(
+                "unknown STM32 string: " + command
+            )
+            return
+        callback, parameter = handler
+        if parameter is None:
+            callback()
+        else:
+            callback(parameter)
+
+    def find_command_handler(self, command):
+        """按命令表查找完全匹配或前缀匹配的回调。"""
+        for key, (match_type, callback) in self.stm32_commands.items():
+            if match_type == 1 and command == key:
+                return callback, None
+            if match_type == 0 and command.startswith(key):
+                return callback, command[len(key):].strip()
+        return None
+
+    def voice_event_callback(self, message):
+        """处理语音模块事件。"""
+        event = message.data.strip()
+        callback = self.voice_events.get(event)
+        if callback is None:
+            self.get_logger().warning("unknown voice event: " + event)
+            return
+        callback()
+
+    def gesture_topic_callback(self, message):
+        """GESTURE 状态下才转发手势。"""
+        gesture = message.data.strip()
+        if self.robot_status != "GESTURE":
+            self.get_logger().info(
+                "ignore gesture in state " + self.robot_status
+            )
+            return
+        command = self.gesture_commands.get(gesture)
+        if command is None:
+            self.get_logger().warning("unknown gesture: " + gesture)
+            return
+        self.publish_stm32_command(command)
+
+    def cross_topic_callback(self, message):
+        """缓存十字点方向，连续两次相同才升级为稳定方向。"""
+        result = message.data.strip().upper()
+        if result not in ("LEFT", "RIGHT"):
+            self.get_logger().warning(
+                "unknown cross direction: " + message.data
+            )
+            return
+
+        if result == self.cross_candidate:
+            self.cross_candidate_count += 1
+        else:
+            self.cross_candidate = result
+            self.cross_candidate_count = 1
+
+        if self.cross_candidate_count < CROSS_CONFIRM_COUNT:
+            return
+
+        if self.cross_side != result:
+            self.get_logger().info("十字点稳定方向: " + result)
+        self.cross_side = result
+        self.cross_side_time = time.monotonic()
+
+    def reset_cross_side(self):
+        """清空十字点方向缓存。"""
+        self.cross_candidate = None
+        self.cross_candidate_count = 0
+        self.cross_side = None
+        self.cross_side_time = 0.0
+        self.side1 = None
+        self.side2 = None
+
+    def take_cross_side(self):
+        """取一次方向快照，没有稳定方向或方向已过期时返回 None。"""
+        if not self.cross_side_is_fresh():
+            self.get_logger().warning(
+                "十字点没有可用的稳定方向: " + str(self.cross_side)
+            )
+            return None
+        self.get_logger().info(
+            "十字点方向快照: " + self.cross_side
+        )
+        return self.cross_side
+
+    def cross_side_is_fresh(self):
+        """判断当前稳定方向是否存在且未过期。"""
+        if self.cross_side is None:
+            return False
+        return time.monotonic() - self.cross_side_time <= CROSS_SIDE_TIMEOUT
+
+    def clear_cross_cache(self):
+        """清空十字点方向缓存，不影响已取的快照。"""
+        self.cross_candidate = None
+        self.cross_candidate_count = 0
+        self.cross_side = None
+        self.cross_side_time = 0.0
+
+    def request_vision(self, enabled):
+        """异步请求视觉节点启动或停止。"""
+        if self.vision_request_pending:
+            self.get_logger().warning("vision request is still pending")
+            return
+        if not self.vision_client.wait_for_service(timeout_sec=0.5):
+            self.get_logger().error("service /vision/start is unavailable")
+            self.set_status("ERROR")
+            return
+
+        request = SetBool.Request()
+        request.data = enabled
+        self.vision_request_pending = True
+        future = self.vision_client.call_async(request)
+        future.add_done_callback(
+            lambda result: self.vision_response_callback(result, enabled)
+        )
+
+    def vision_response_callback(self, future, enabled):
+        """处理视觉 Service 响应。"""
+        self.vision_request_pending = False
+        try:
+            response = future.result()
+        except Exception as error:
+            self.get_logger().error("vision service failed: " + str(error))
+            self.set_status("ERROR")
+            return
+        if not response.success:
+            self.get_logger().error(
+                "vision operation failed: " + response.message
+            )
+            self.set_status("ERROR")
+            return
+        self.set_status("GESTURE" if enabled else "WAIT_SHOW")
+        self.get_logger().info(response.message)
+
+    def request_cross_vision(self, enabled):
+        """异步请求十字点识别启动或停止，服务不可用时返回 False。"""
+        if self.cross_vision_request_pending:
+            # 有请求在飞时记住最新目标，等回调回来再补发。
+            self.cross_vision_pending_enabled = enabled
+            self.get_logger().info(
+                "cross vision request pending, queued: " + str(enabled)
+            )
+            return True
+        if not self.cross_vision_client.wait_for_service(timeout_sec=0.5):
+            self.get_logger().error(
+                "service /vision/cross/start is unavailable"
+            )
+            return False
+
+        request = SetBool.Request()
+        request.data = enabled
+        self.cross_vision_request_pending = True
+        self.cross_vision_pending_enabled = None
+        future = self.cross_vision_client.call_async(request)
+        future.add_done_callback(
+            lambda result: self.cross_vision_response_callback(result, enabled)
+        )
+        return True
+
+    def cross_vision_response_callback(self, future, enabled):
+        """处理十字点视觉 Service 响应。"""
+        self.cross_vision_request_pending = False
+        response = None
+        error = None
+        try:
+            response = future.result()
+        except Exception as exception:
+            error = exception
+
+        if error is not None:
+            self.get_logger().error(
+                "cross vision service failed: " + str(error)
+            )
+            if enabled:
+                self.abort_move_center("十字点识别启动异常")
+        elif not response.success:
+            self.get_logger().error(
+                "cross vision failed: " + response.message
+            )
+            if enabled:
+                self.abort_move_center("十字点识别启动失败")
+        else:
+            self.get_logger().info(response.message)
+
+        queued = self.cross_vision_pending_enabled
+        self.cross_vision_pending_enabled = None
+        if queued is not None and queued != enabled:
+            self.request_cross_vision(queued)
+
+    def publish_stm32_command(self, command):
+        """发布一条发给 STM32 的命令。"""
+        self.stm32_command_publisher.publish(String(data=command))
+        self.get_logger().info("send STM32: " + command)
+
+    def stop_robot(self):
+        """处理 STM32 的停止反馈。"""
+        self.get_logger().info("STM32 reports robot stopped")
+
+    def move(self, parameter):
+        """解析 speed:linear angular 反馈。"""
+        parts = parameter.split()
+        if len(parts) != 2:
+            self.get_logger().warning("bad speed parameters: " + parameter)
+            return
+        try:
+            linear = float(parts[0])
+            angular = float(parts[1])
+        except ValueError:
+            self.get_logger().warning("speed parameters are not numbers")
+            return
+        self.get_logger().info(
+            f"speed feedback: linear={linear}, angular={angular}"
+        )
+
+    def gesture_begin(self):
+        """请求启动手势识别。"""
+        self.request_vision(True)
+
+    def cancel_timer(self, name):
+        """取消并销毁指定名字的定时器。"""
+        timer = getattr(self, name)
+        if timer is None:
+            return
+        timer.cancel()
+        self.destroy_timer(timer)
+        setattr(self, name, None)
+
+    def cancel_move_center_timers(self):
+        """取消场地中心流程里的全部定时器。"""
+        self.cancel_timer("turn_arm_to_90")
+        self.cancel_timer("reset_arm")
+        self.cancel_timer("start_move_to_center")
+
+    def abort_move_center(self, reason):
+        """中止场地中心流程，停视觉并进入错误状态。"""
+        self.get_logger().error("move_center 中止: " + reason)
+        self.cancel_move_center_timers()
+        self.request_cross_vision(False)
+        self.set_status("ERROR")
+
+    def move_center(self):
+        """进入场地中心流程。"""
+        self.set_status("SEARCH_CENTER")
+        self.cancel_move_center_timers()
+        self.reset_cross_side()
+        self.publish_stm32_command("set 17 420 1000")
+        self.publish_stm32_command("set 18 380 1000")
+        self.publish_stm32_command("set 20 720 1000")
+        self.turn_arm_to_90 = self.create_timer(
+            5, self.turn_arm_to_90_callback
+        )
+        if not self.request_cross_vision(True):
+            self.cancel_move_center_timers()
+            self.set_status("ERROR")
+            return
+        self.set_status("MOVE_TO_CENTER")
+
+    def turn_arm_to_90_callback(self):
+        """5 秒后先取第一侧方向，再让机械臂转到 90°。"""
+        self.cancel_timer("turn_arm_to_90")
+        self.side1 = self.take_cross_side()
+        self.publish_stm32_command("set 17 45 1000")
+        # 机械臂转动期间丢弃旧方向，等 90° 稳定后重新累计。
+        self.clear_cross_cache()
+        self.reset_arm = self.create_timer(5, self.reset_arm_callback)
+
+    def reset_arm_callback(self):
+        """5 秒后机械臂回中，取第二侧方向并判定。"""
+        self.cancel_timer("reset_arm")
+        # 机械臂仍在 90°，先取第二侧快照再回中。
+        self.side2 = self.take_cross_side()
+        self.publish_stm32_command("set 17 500 1000")
+        self.publish_stm32_command("set 18 500 1000")
+        self.publish_stm32_command("set 19 500 1000")
+        self.publish_stm32_command("set 20 500 1000")
+        self.request_cross_vision(False)
+        self.evaluate_center_sides()
+
+    def evaluate_center_sides(self):
+        """两次方向相反才允许移动到场地中心。"""
+        side1 = self.side1
+        side2 = self.side2
+        self.get_logger().info(
+            f"场地方向判定: side1={side1}, side2={side2}"
+        )
+
+        if side1 is None or side2 is None:
+            self.abort_move_center(
+                f"无法识别场地方向: side1={side1}, side2={side2}"
+            )
+            return
+
+        if side1 == side2:
+            self.abort_move_center("两次识别方向相同: " + side1)
+            return
+
+        self.get_logger().info("两次方向相反，准备移动到场地中心")
+        self.start_move_to_center = self.create_timer(
+            2, self.start_move_to_center_callback
+        )
+
+    def start_move_to_center_callback(self):
+        """2 秒后开始移动到场地中心，并取消定时器。"""
+        self.cancel_timer("start_move_to_center")
+        self.publish_stm32_command("move 0.15 0.0")
+
+    def destroy_node(self):
+        self.cancel_move_center_timers()
+        self.get_logger().info("show_manager_node stopped")
+        return super().destroy_node()
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = ShowManagerNode()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()
+

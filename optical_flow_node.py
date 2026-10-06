@@ -14,17 +14,8 @@ START_REGISTER = 0x00
 READ_LENGTH = 13
 
 # 按顺序探测系统中可能存在的 I2C 设备文件。
-I2C_BUS_LIST = [
-    "/dev/i2c-1",
-    "/dev/i2c-2",
-    "/dev/i2c-3",
-    "/dev/i2c-5",
-    "/dev/i2c-7",
-    "/dev/i2c-8",
-    "/dev/i2c-9",
-    "/dev/i2c-13",
-    "/dev/i2c-15",
-]
+# 光流模块固定连接到香橙派 I2C1。
+I2C_BUS_LIST = ["/dev/i2c-1"]
 
 EXPECTED_DEVICE_ID = 0x15
 VALID_VALUE = 245
@@ -68,15 +59,22 @@ class OpticalFlowNode(Node):
         """从寄存器 0x00 开始逐字节读取 13 字节。"""
         result = wiringpi.wiringPiI2CWrite(fd, START_REGISTER)
         if result < 0:
-            raise RuntimeError("写入起始寄存器失败")
+            self.log_error_throttled(
+                f"I2C 写起始寄存器失败：result={result}，仍继续读取原始字节"
+            )
 
-        data = bytearray()
+        data = []
         for _ in range(READ_LENGTH):
             value = wiringpi.wiringPiI2CRead(fd)
-            if value < 0:
-                raise RuntimeError("读取数据字节失败")
-            data.append(value & 0xFF)
+            data.append(value if value < 0 else value & 0xFF)
         return data
+
+    def format_raw(self, data):
+        """格式化完整或部分读取到的原始字节。"""
+        return " ".join(
+            f"{value:02X}" if 0 <= value <= 0xFF else str(value)
+            for value in data
+        )
 
     def close_i2c(self):
         """关闭当前 I2C 文件描述符并清除连接状态。"""
@@ -96,6 +94,9 @@ class OpticalFlowNode(Node):
             if fd < 0:
                 return None
             data = self.read_bytes(fd)
+            self.get_logger().info(
+                f"{device} 原始读取：raw=[{self.format_raw(data)}]"
+            )
         except Exception as error:
             # wiringPi 打开设备失败时可能抛异常，而不只是返回负数。
             self.log_error_throttled(f"{device} 打开或读取失败：{error}")
@@ -103,8 +104,19 @@ class OpticalFlowNode(Node):
                 os.close(fd)
             return None
 
-        # 地址打开成功不代表目标设备存在，使用设备 ID 验证。
+        failed = [index for index, value in enumerate(data) if value < 0]
+        if failed:
+            self.log_error_throttled(
+                f"{device} 部分读取失败：raw=[{self.format_raw(data)}]，"
+                f"失败字节索引={failed}"
+            )
+            os.close(fd)
+            return None
+
         if len(data) != READ_LENGTH or data[0] != EXPECTED_DEVICE_ID:
+            self.log_error_throttled(
+                f"{device} 设备 ID 或帧长度异常：raw=[{self.format_raw(data)}]"
+            )
             os.close(fd)
             return None
 
@@ -196,8 +208,23 @@ class OpticalFlowNode(Node):
 
         try:
             data = self.read_bytes(self.i2c_fd)
+            self.get_logger().info(
+                f"光流原始读取：raw=[{self.format_raw(data)}]"
+            )
+            failed = [index for index, value in enumerate(data) if value < 0]
+            if failed:
+                self.log_error_throttled(
+                    f"光流帧部分读取失败：raw=[{self.format_raw(data)}]，"
+                    f"失败字节索引={failed}"
+                )
+                self.close_i2c()
+                return
             if data[0] != EXPECTED_DEVICE_ID:
-                raise RuntimeError("设备 ID 不匹配")
+                self.log_error_throttled(
+                    f"光流设备 ID 异常：raw=[{self.format_raw(data)}]"
+                )
+                self.close_i2c()
+                return
             self.process_data(data)
         except Exception as error:
             self.log_error_throttled(f"光流读取异常，稍后重连：{error}")

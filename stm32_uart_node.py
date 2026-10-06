@@ -68,7 +68,7 @@ class Stm32UartNode(Node):
                 self.receive_buf.clear()
 
     def check_tcp(self):
-        """接受一个 TCP 监测客户端，并丢弃客户端发来的数据。"""
+        """接受一个 TCP 客户端，并将收到的字节原样转发到 UART7。"""
         if self.tcp_client is None:
             try:
                 client, address = self.tcp_server.accept()
@@ -87,9 +87,21 @@ class Stm32UartNode(Node):
                 self.tcp_client = None
                 self.get_logger().info('TCP monitor disconnected')
             elif data:
-                self.get_logger().warning(
-                    'TCP monitor is read-only; incoming data discarded'
-                )
+                if self.Serial < 0:
+                    self.get_logger().warning(
+                        f"TCP data discarded because STM32 UART is unavailable: {data!r}"
+                    )
+                else:
+                    try:
+                        for value in data:
+                            wiringpi.serialPutchar(self.Serial, value)
+                        self.get_logger().info(
+                            f"TCP -> STM32 UART7: {data!r}"
+                        )
+                    except (OSError, RuntimeError) as error:
+                        self.get_logger().warning(
+                            f"TCP data to STM32 UART failed: {error}"
+                        )
         except BlockingIOError:
             pass
         except OSError as error:
