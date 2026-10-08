@@ -467,7 +467,7 @@ class ShowManagerNode(Node):
 
     def StartMoveToCenter(self):
         ## STM32反馈转向完成后，发送前进指令，10秒后停止。
-        self.publish_stm32_command("move 0.15 0 1.5")
+        self.publish_stm32_command("move 0.18 0 1.5")
         self.move_to_center_timer = self.create_timer(10, self.move_to_center_timeout_callback)
 
     def move_to_center_timeout_callback(self):

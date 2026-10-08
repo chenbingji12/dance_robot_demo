@@ -10,6 +10,18 @@ from std_srvs.srv import SetBool
 
 VISION_PYTHON = "/home/orangepi/Desktop/competition/.venv/bin/python"
 
+# 十字点识别是否顺带按 5 秒两段时序拍照，以及照片保存的根目录。
+CROSS_CAPTURE_ENABLED = False
+CROSS_CAPTURE_DIR = "/home/orangepi/Desktop/competition/photo"
+
+
+def _cross_capture_args():
+    """十字点脚本参数：始终关闭窗口，按开关追加拍照目录。"""
+    args = ["--no-display"]
+    if CROSS_CAPTURE_ENABLED:
+        args.extend(["--capture-dir", CROSS_CAPTURE_DIR])
+    return args
+
 VISION_KINDS = {
     "gesture": {
         "script": "/home/orangepi/Desktop/competition/gesture.py",
@@ -25,7 +37,7 @@ VISION_KINDS = {
         "topic": "/vision/cross",
         "service": "/vision/cross/start",
         "label": "十字点",
-        "args": ["--no-display"],
+        "args": _cross_capture_args(),
     },
 }
 
