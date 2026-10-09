@@ -24,7 +24,7 @@ import time
 import rclpy
 from rclpy.node import Node
 from std_msgs.msg import String
-from std_srvs.srv import SetBool
+from std_srvs.srv import SetBool, Trigger
 
 ROBOT_STATUS = {
     "WAIT_READY": 0,
@@ -64,6 +64,8 @@ class ShowManagerNode(Node):
         self.voice_events = {
             "move_center": self.move_center,
             "gesture_begin": self.gesture_begin,
+            "music_recognize": self.music_recognize,
+            "gesture_stop": self.gesture_stop,
         }
 
         self.gesture_commands = {
@@ -93,14 +95,29 @@ class ShowManagerNode(Node):
         self.cross_subscriber = self.create_subscription(
             String, "/vision/cross", self.cross_topic_callback, 10
         )
+        self.optical_flow_subscriber = self.create_subscription(
+            String, "/optical_flow/data", self.optical_flow_topic_callback, 10
+        )
 
         self.vision_client = self.create_client(SetBool, "/vision/start")
+        self.optical_flow_reset_pending = False
+        self.move_to_center_timer = None
+
         self.cross_vision_client = self.create_client(
             SetBool, "/vision/cross/start"
         )
+        self.optical_flow_reset_service = self.create_client(Trigger, "/optical_flow/reset")
+        self.music_recognize_client = self.create_client(
+            SetBool, "/music/recognize"
+        )
+
         self.vision_request_pending = False
         self.cross_vision_request_pending = False
         self.cross_vision_pending_enabled = None
+        self.music_request_pending = False
+
+        self.x_mm = 0.0
+        self.y_mm = 0.0
 
         # 场地中心流程使用的方向统计和定时器。
         self.cross_window_active = False
@@ -362,6 +379,10 @@ class ShowManagerNode(Node):
         """请求启动手势识别。"""
         self.request_vision(True)
 
+    def gesture_stop(self):
+        """请求停止手势识别。"""
+        self.request_vision(False)
+
     def cancel_timer(self, name):
         """取消并销毁指定名字的定时器。"""
         timer = getattr(self, name)
@@ -384,13 +405,99 @@ class ShowManagerNode(Node):
         self.request_cross_vision(False)
         self.set_status("ERROR")
 
+    def optical_flow_topic_callback(self, msg):
+        """解析光流消息，更新累计 X 位移。"""
+        try:
+            fields = dict(
+                item.split(":", 1)
+                for item in msg.data.split(",")
+                if ":" in item
+            )
+            self.x_mm = float(fields["x_mm"])
+            self.y_mm = float(fields["y_mm"])
+        except (KeyError, ValueError):
+            self.get_logger().warning(
+                "无法解析光流数据中的 x_mm 或 y_mm: " + msg.data
+            )
+    
+    def reset_optical_flow_sync(self):
+        if not self.optical_flow_reset_service.wait_for_service(timeout_sec=1.0):
+            self.get_logger().error("服务 /optical_flow/reset 不可用")
+            return False
+
+        response = self.optical_flow_reset_service.call(Trigger.Request())
+        if not response.success:
+            self.get_logger().error("光流复位失败: " + response.message)
+            return False
+
+        return True
+
+    '''
+    ******************************************************************************************************
+    音乐识别流程代码
+    **************************************************************************************************
+    '''
+
+    def request_music_recognition(self, enabled):
+        """异步请求音乐识别启动或停止，避免阻塞状态机。"""
+        if self.music_request_pending:
+            self.get_logger().warning("music request is still pending")
+            return
+        if not self.music_recognize_client.wait_for_service(timeout_sec=0.5):
+            self.get_logger().error(
+                "service /music/recognize is unavailable"
+            )
+            self.set_status("ERROR")
+            return
+
+        request = SetBool.Request()
+        request.data = enabled
+        self.music_request_pending = True
+        future = self.music_recognize_client.call_async(request)
+        future.add_done_callback(
+            lambda result: self.music_response_callback(result, enabled)
+        )
+
+    def music_response_callback(self, future, enabled):
+        """处理音乐识别 Service 响应。"""
+        self.music_request_pending = False
+        try:
+            response = future.result()
+        except Exception as error:
+            self.get_logger().error("music service failed: " + str(error))
+            self.set_status("ERROR")
+            return
+        if not response.success:
+            self.get_logger().error(
+                "music operation failed: " + response.message
+            )
+            self.set_status("ERROR")
+            return
+        self.set_status("MUSIC_RECOGNITION" if enabled else "WAIT_SHOW")
+        self.get_logger().info(response.message)
+
+    def music_recognize(self):
+        # 开启音乐识别
+        self.request_music_recognition(True)
+
+    '''
+    ********************************************************************************************************
+    开启节拍识别，识别完开始跳舞
+    ****************************************************************************************************
+    '''
+    '''
+    *******************************************************************************************************
+    循迹流程代码
+    *********************************************************************************************
+    '''
+
     def move_center(self):
         """进入场地中心流程。"""
         self.set_status("SEARCH_CENTER")
         self.cancel_move_center_timers()
         self.reset_cross_side()
         self.start_cross_window()
-        self.publish_stm32_command("set 17 420 1000")
+        self.publish_stm32_command("set 17 90 1000")
         self.publish_stm32_command("set 18 380 1000")
         self.publish_stm32_command("set 20 740 1000")
         self.turn_arm_to_90 = self.create_timer(
@@ -406,7 +513,7 @@ class ShowManagerNode(Node):
         """5 秒后结算第一侧方向，再让机械臂转到 90° 并开始第二次统计。"""
         self.cancel_timer("turn_arm_to_90")
         self.side1 = self.finish_cross_window("1")
-        self.publish_stm32_command("set 17 45 1000")
+        self.publish_stm32_command("set 17 500 1000")
         # 机械臂转动期间丢弃过渡帧，稳定后再开始第二次统计。
         self.start_cross_window(CROSS_TRANSITION_IGNORE_SEC)
         self.reset_arm = self.create_timer(5, self.reset_arm_callback)
@@ -424,7 +531,7 @@ class ShowManagerNode(Node):
         self.evaluate_center_sides()
 
     def evaluate_center_sides(self):
-        """按两次识别结果决定转向指令，相同或无数据时默认右转。"""
+        """按两次识别结果决定转向指令，相同或无数据时默认左转。"""
         side1 = self.side1
         side2 = self.side2
         self.get_logger().info(
@@ -438,7 +545,7 @@ class ShowManagerNode(Node):
             command = TURN_RIGHT_COMMAND
             reason = "场地在机器人右边"
         else:
-            command = TURN_RIGHT_COMMAND
+            command = TURN_LEFT_COMMAND
             reason = f"两次方向未构成相反: side1={side1}, side2={side2}"
 
         self.pending_turn_command = command
@@ -459,21 +566,62 @@ class ShowManagerNode(Node):
             return
         self.publish_stm32_command(command)
 
+    def move_to_center_timeout_callback(self):
+        #每20ms检查一次光流数据是否到达预定值
+        if self.x_mm>=400:
+            self.cancel_timer("move_to_center_timer")
+            self.publish_stm32_command("stopmove")
+            self.publish_stm32_command("half_stand_to_init")
+
+
+
     '''
-    **************************************************************
+    ************************************************************************************************************
     STM32反馈后执行的函数
-    ***********************************************************
+    ************************************************************************************************************
     '''
 
     def StartMoveToCenter(self):
-        ## STM32反馈转向完成后，发送前进指令，10秒后停止。
+        """STM32反馈转向完成后，异步复位光流。"""
+        if self.optical_flow_reset_pending:
+            self.get_logger().warning("光流复位请求仍在处理中")
+            return
+
+        if not self.optical_flow_reset_service.service_is_ready():
+            self.get_logger().error("服务 /optical_flow/reset 不可用")
+            self.set_status("ERROR")
+            return
+
+        self.optical_flow_reset_pending = True
+        future = self.optical_flow_reset_service.call_async(Trigger.Request())
+        future.add_done_callback(self.optical_flow_reset_response_callback)
+
+    def optical_flow_reset_response_callback(self, future):
+        """复位成功后开始移动。"""
+        self.optical_flow_reset_pending = False
+
+        try:
+            response = future.result()
+        except Exception as error:
+            self.get_logger().error("光流复位服务调用失败: " + str(error))
+            self.set_status("ERROR")
+            return
+
+        if not response.success:
+            self.get_logger().error("光流复位失败: " + response.message)
+            self.set_status("ERROR")
+            return
+
+        self.x_mm = 0.0
+        self.y_mm = 0.0
         self.publish_stm32_command("move 0.18 0 1.5")
-        self.move_to_center_timer = self.create_timer(10, self.move_to_center_timeout_callback)
+        self.move_to_center_timer = self.create_timer(
+            0.02, self.move_to_center_timeout_callback
+        )
 
-    def move_to_center_timeout_callback(self):
-
-        self.cancel_timer("move_to_center_timer")
-        self.publish_stm32_command("stopmove")
+    def gesture_stop(self):
+        """请求停止手势识别。"""
+        self.request_vision(False)
 
     def destroy_node(self):
         self.cancel_move_center_timers()
@@ -495,4 +643,3 @@ def main(args=None):
 
 if __name__ == "__main__":
     main()
-
