@@ -42,9 +42,15 @@ ROBOT_STATUS = {
 # 十字点方向统计：机械臂转动后忽略过渡帧的时长，以及判定后延时发送指令。
 CROSS_TRANSITION_IGNORE_SEC = 1.0
 CROSS_TURN_DELAY_SEC = 2.0
-# 判定后发送的转向指令。
-TURN_LEFT_COMMAND = "turn_left:45"
-TURN_RIGHT_COMMAND = "turn_right:45"
+# 判定后发送的侧移指令。
+TURN_LEFT_COMMAND = "move 0.18 1.5 2"
+TURN_RIGHT_COMMAND = "move 0.18 1.5 3"
+# 场地中心流程：侧移与直走的目标距离、超时保护和停稳等待。
+CENTER_SIDE_TARGET_MM = 200.0
+CENTER_FORWARD_TARGET_MM = 200.0
+CENTER_MOTION_TIMEOUT_SEC = 8.0
+CENTER_SETTLE_SEC = 1.0
+CENTER_FORWARD_COMMAND = "move 0.18 0 1.5 0"
 
 
 
@@ -56,7 +62,6 @@ class ShowManagerNode(Node):
 
         # 完全匹配使用 1，前缀匹配使用 0。
         self.stm32_commands = {
-            "Turn_Left_Or_Right_Task finish":(1, self.StartMoveToCenter),
             "robot has stopped": (1, self.stop_robot),
             "speed:": (0, self.move),
         }
@@ -69,12 +74,12 @@ class ShowManagerNode(Node):
         }
 
         self.gesture_commands = {
-            "open": "gesture:open",
-            "close": "gesture:close",
-            "1": "gesture:1",
-            "2": "gesture:2",
-            "3": "gesture:3",
-            "4": "gesture:4",
+            "open": "flower_open",
+            "close": "flower_close",
+            "1": "arm_action_1",
+            "2": "arm_action_2",
+            "3": "init_to_half_stand",
+            "4": "half_stand_to_init",
         }
 
         self.stm32_command_publisher = self.create_publisher(
@@ -97,6 +102,9 @@ class ShowManagerNode(Node):
         )
         self.optical_flow_subscriber = self.create_subscription(
             String, "/optical_flow/data", self.optical_flow_topic_callback, 10
+        )
+        self.beat_start_publisher = self.create_publisher(
+        String, "/music/beat_start", 10
         )
 
         self.vision_client = self.create_client(SetBool, "/vision/start")
@@ -128,6 +136,12 @@ class ShowManagerNode(Node):
         self.side1 = None
         self.side2 = None
         self.pending_turn_command = None
+        self.pending_side_direction = None
+        # 场地中心侧移/直走阶段状态。
+        self.center_phase = None
+        self.center_phase_start = 0.0
+        self.center_side_direction = None
+        self.center_side_command = None
         self.turn_arm_to_90 = None
         self.reset_arm = None
         self.start_move_to_center = None
@@ -397,6 +411,7 @@ class ShowManagerNode(Node):
         self.cancel_timer("turn_arm_to_90")
         self.cancel_timer("reset_arm")
         self.cancel_timer("start_move_to_center")
+        self.cancel_timer("move_to_center_timer")
 
     def abort_move_center(self, reason):
         """中止场地中心流程，停视觉并进入错误状态。"""
@@ -495,6 +510,7 @@ class ShowManagerNode(Node):
         """进入场地中心流程。"""
         self.set_status("SEARCH_CENTER")
         self.cancel_move_center_timers()
+        self.reset_center_motion()
         self.reset_cross_side()
         self.start_cross_window()
         self.publish_stm32_command("set 17 90 1000")
@@ -540,15 +556,19 @@ class ShowManagerNode(Node):
 
         if side1 == "LEFT" and side2 == "RIGHT":
             command = TURN_LEFT_COMMAND
+            direction = "LEFT"
             reason = "场地在机器人左边"
         elif side1 == "RIGHT" and side2 == "LEFT":
             command = TURN_RIGHT_COMMAND
+            direction = "RIGHT"
             reason = "场地在机器人右边"
         else:
             command = TURN_LEFT_COMMAND
+            direction = "LEFT"
             reason = f"两次方向未构成相反: side1={side1}, side2={side2}"
 
         self.pending_turn_command = command
+        self.pending_side_direction = direction
         self.get_logger().info(
             f"{reason}，将发送 {command}"
         )
@@ -556,20 +576,126 @@ class ShowManagerNode(Node):
             CROSS_TURN_DELAY_SEC, self.start_move_to_center_callback
         )
 
+    def reset_center_motion(self):
+        """清空侧移与直走的阶段状态，避免残留状态影响新流程。"""
+        self.center_phase = None
+        self.center_phase_start = 0.0
+        self.center_side_direction = None
+        self.center_side_command = None
+        self.pending_side_direction = None
+
     def start_move_to_center_callback(self):
-        """2 秒后发送转向指令，保持 MOVE_TO_CENTER 状态。"""
+        """2 秒后复位光流，准备发送侧移指令。"""
         self.cancel_timer("start_move_to_center")
         command = self.pending_turn_command
+        direction = self.pending_side_direction
         self.pending_turn_command = None
-        if command is None:
-            self.get_logger().warning("没有待发送的转向指令")
+        self.pending_side_direction = None
+        if command is None or direction is None:
+            self.get_logger().warning("没有待发送的侧移指令")
             return
-        self.publish_stm32_command(command)
+
+        self.center_side_command = command
+        self.center_side_direction = direction
+        self.center_phase = "SIDE_PENDING"
+        self.request_center_flow_reset(self.begin_center_side)
+
+    def request_center_flow_reset(self, on_success):
+        """异步复位光流累计位移，成功后执行 on_success。"""
+        if self.optical_flow_reset_pending:
+            self.get_logger().warning("光流复位请求仍在处理中")
+            return
+        if not self.optical_flow_reset_service.service_is_ready():
+            self.get_logger().error("服务 /optical_flow/reset 不可用")
+            self.publish_stm32_command("stopmove")
+            return
+
+        self.optical_flow_reset_pending = True
+        future = self.optical_flow_reset_service.call_async(Trigger.Request())
+        future.add_done_callback(
+            lambda result: self.center_flow_reset_callback(result, on_success)
+        )
+
+    def center_flow_reset_callback(self, future, on_success):
+        """处理光流复位响应，成功后继续下一步动作。"""
+        self.optical_flow_reset_pending = False
+
+        try:
+            response = future.result()
+        except Exception as error:
+            self.get_logger().error("光流复位服务调用失败: " + str(error))
+            self.publish_stm32_command("stopmove")
+            return
+
+        if not response.success:
+            self.get_logger().error("光流复位失败: " + response.message)
+            self.publish_stm32_command("stopmove")
+            return
+
+        self.x_mm = 0.0
+        self.y_mm = 0.0
+        on_success()
+
+    def begin_center_side(self):
+        """光流清零后发送侧移指令，并开始 SIDE 阶段计时。"""
+        self.center_phase = "SIDE"
+        self.center_phase_start = time.monotonic()
+        self.publish_stm32_command(self.center_side_command)
+        self.move_to_center_timer = self.create_timer(
+            0.02, self.move_to_center_timeout_callback
+        )
+
+    def begin_center_forward(self):
+        """光流清零后发送直走指令，并开始 FORWARD 阶段计时。"""
+        self.center_phase = "FORWARD"
+        self.center_phase_start = time.monotonic()
+        self.publish_stm32_command(CENTER_FORWARD_COMMAND)
+        self.move_to_center_timer = self.create_timer(
+            0.02, self.move_to_center_timeout_callback
+        )
 
     def move_to_center_timeout_callback(self):
-        #每20ms检查一次光流数据是否到达预定值
-        if self.x_mm>=400:
+        """每 20ms 检查一次光流数据，按阶段推进侧移与直走。"""
+        phase = self.center_phase
+        if phase is None:
             self.cancel_timer("move_to_center_timer")
+            return
+
+        elapsed = time.monotonic() - self.center_phase_start
+        if elapsed > CENTER_MOTION_TIMEOUT_SEC:
+            self.get_logger().error(
+                f"场地中心 {phase} 阶段超时（{CENTER_MOTION_TIMEOUT_SEC}s），已停车"
+            )
+            self.cancel_timer("move_to_center_timer")
+            self.reset_center_motion()
+            self.publish_stm32_command("stopmove")
+            return
+
+        if phase == "SIDE":
+            if self.center_side_direction == "LEFT":
+                reached = self.y_mm <= -CENTER_SIDE_TARGET_MM
+            else:
+                reached = self.y_mm >= CENTER_SIDE_TARGET_MM
+            if reached:
+                self.publish_stm32_command("stopmove")
+                self.center_phase = "SETTLE"
+                self.center_phase_start = time.monotonic()
+            return
+
+        if phase == "SETTLE":
+            if elapsed < CENTER_SETTLE_SEC:
+                return
+            # 停稳后再次清零光流，为直走做准备。
+            self.cancel_timer("move_to_center_timer")
+            self.center_phase = "FORWARD_PENDING"
+            self.center_phase_start = time.monotonic()
+            self.request_center_flow_reset(self.begin_center_forward)
+            return
+
+        # FORWARD 阶段：等待累计前进距离到位。
+        if self.x_mm >= CENTER_FORWARD_TARGET_MM:
+            self.cancel_timer("move_to_center_timer")
+            self.center_phase = None
             self.publish_stm32_command("stopmove")
             self.publish_stm32_command("half_stand_to_init")
 
@@ -580,44 +706,6 @@ class ShowManagerNode(Node):
     STM32反馈后执行的函数
     ************************************************************************************************************
     '''
-
-    def StartMoveToCenter(self):
-        """STM32反馈转向完成后，异步复位光流。"""
-        if self.optical_flow_reset_pending:
-            self.get_logger().warning("光流复位请求仍在处理中")
-            return
-
-        if not self.optical_flow_reset_service.service_is_ready():
-            self.get_logger().error("服务 /optical_flow/reset 不可用")
-            self.set_status("ERROR")
-            return
-
-        self.optical_flow_reset_pending = True
-        future = self.optical_flow_reset_service.call_async(Trigger.Request())
-        future.add_done_callback(self.optical_flow_reset_response_callback)
-
-    def optical_flow_reset_response_callback(self, future):
-        """复位成功后开始移动。"""
-        self.optical_flow_reset_pending = False
-
-        try:
-            response = future.result()
-        except Exception as error:
-            self.get_logger().error("光流复位服务调用失败: " + str(error))
-            self.set_status("ERROR")
-            return
-
-        if not response.success:
-            self.get_logger().error("光流复位失败: " + response.message)
-            self.set_status("ERROR")
-            return
-
-        self.x_mm = 0.0
-        self.y_mm = 0.0
-        self.publish_stm32_command("move 0.18 0 1.5")
-        self.move_to_center_timer = self.create_timer(
-            0.02, self.move_to_center_timeout_callback
-        )
 
     def gesture_stop(self):
         """请求停止手势识别。"""
