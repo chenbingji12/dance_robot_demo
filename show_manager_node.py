@@ -19,6 +19,7 @@ ros2 launch dance_robot_demo demo.launch.py
 '''
 
 #主控节点，管理舞蹈机器人的状态机。
+import re
 import time
 
 import rclpy
@@ -43,14 +44,17 @@ ROBOT_STATUS = {
 CROSS_TRANSITION_IGNORE_SEC = 1.0
 CROSS_TURN_DELAY_SEC = 2.0
 # 判定后发送的侧移指令。
-TURN_LEFT_COMMAND = "move 0.18 1.5 2"
-TURN_RIGHT_COMMAND = "move 0.18 1.5 3"
+TURN_LEFT_COMMAND = "move 0.18 0 1.5 2"
+TURN_RIGHT_COMMAND = "move 0.18 0 1.5 3"
 # 场地中心流程：侧移与直走的目标距离、超时保护和停稳等待。
-CENTER_SIDE_TARGET_MM = 200.0
-CENTER_FORWARD_TARGET_MM = 200.0
-CENTER_MOTION_TIMEOUT_SEC = 8.0
+CENTER_SIDE_TARGET_MM = 75.0
+CENTER_FORWARD_TARGET_MM = 20.0
+CENTER_MOTION_TIMEOUT_SEC = 70.0
 CENTER_SETTLE_SEC = 1.0
 CENTER_FORWARD_COMMAND = "move 0.18 0 1.5 0"
+
+# 播放开始后延迟一段时间再发机械臂节拍动作，确保 STM32 已收到 beat_start。
+ARM_ACTION_START_DELAY_SEC = 0.5
 
 
 
@@ -64,6 +68,8 @@ class ShowManagerNode(Node):
         self.stm32_commands = {
             "robot has stopped": (1, self.stop_robot),
             "speed:": (0, self.move),
+            "Current IMU Yaw:": (0, self.collect_IMU_yaw_callback),
+            "Turn_Left_Or_Right_Task finish": (1, self.turn_to_correct_derection_finish_callback),
         }
 
         self.voice_events = {
@@ -71,6 +77,7 @@ class ShowManagerNode(Node):
             "gesture_begin": self.gesture_begin,
             "music_recognize": self.music_recognize,
             "gesture_stop": self.gesture_stop,
+            "bpm_begin": self.bpm_begin,
         }
 
         self.gesture_commands = {
@@ -106,6 +113,22 @@ class ShowManagerNode(Node):
         self.beat_start_publisher = self.create_publisher(
         String, "/music/beat_start", 10
         )
+        self.music_beat_subscriber = self.create_subscription(
+            String, "/music/status", self.music_status_callback, 10
+        )
+        # /music/status 上也会出现 analysis_ready，需要同样处理。
+        self.music_status_analysis_subscriber = self.create_subscription(
+            String, "/music/status", self.music_beat_status_callback, 10
+        )
+        self.music_play_publisher = self.create_publisher(
+            String, "/music/play", 10
+        )
+        # 播放节点把 preloading / play_started / play_failed
+        # 发在 /music/play_status，这里也要订阅一份。
+        self.music_play_status_subscriber = self.create_subscription(
+            String, "/music/play_status", self.music_beat_status_callback, 10
+        )
+        self.voice_uart_cmd=self.create_publisher(String, "/voice/event", 10)
 
         self.vision_client = self.create_client(SetBool, "/vision/start")
         self.optical_flow_reset_pending = False
@@ -123,6 +146,8 @@ class ShowManagerNode(Node):
         self.cross_vision_request_pending = False
         self.cross_vision_pending_enabled = None
         self.music_request_pending = False
+
+        self.yaw_before_stand = ""  # 起立前IMU角度，保存为数值字符串
 
         self.x_mm = 0.0
         self.y_mm = 0.0
@@ -145,6 +170,7 @@ class ShowManagerNode(Node):
         self.turn_arm_to_90 = None
         self.reset_arm = None
         self.start_move_to_center = None
+        self.arm_action_start_timer = None
 
         self.robot_status = "WAIT_READY"
         self.error_timer = self.create_timer(0.02, self.check_error)
@@ -500,6 +526,305 @@ class ShowManagerNode(Node):
     开启节拍识别，识别完开始跳舞
     ****************************************************************************************************
     '''
+
+    def bpm_begin(self):
+        """语音直接开启节拍识别。"""
+        self.start_beat_recognition("pure_music/" + self.DANCE_SONG_NAME)
+        self.get_logger().info("已请求节拍分析: " + self.DANCE_SONG_NAME)
+
+    def start_beat_recognition(self, song):
+        song = song.strip()
+        if not song:
+            self.get_logger().warning("歌曲名为空，无法启动节拍分析")
+            return
+
+        self.beat_start_publisher.publish(String(data=song))
+        self.get_logger().info("已请求节拍分析: " + song)
+
+    # 播放的歌曲必须是绝对路径，播放脚本才不会去 音频库 里找。
+    DANCE_SONG_NAME = "盛唐游.wav"
+    DANCE_SONG_PATH = (
+        "/home/orangepi/Desktop/competition/pure_music/盛唐游.wav"
+    )
+
+    def music_status_callback(self, msg):
+        """处理音乐识别与节拍状态消息。"""
+        status = msg.data.strip()
+
+        if status.startswith("MUSIC_FINISHED"):
+            self.voice_uart_cmd.publish(String(data="music_recognize_finish"))
+            self.get_logger().info("音乐识别完成，请求节拍分析")
+
+    def music_beat_status_callback(self, msg):
+        """处理音乐识别与节拍状态消息。"""
+        status = msg.data.strip()
+
+        if status.startswith("analysis_ready:"):
+            # 节拍分析完成，交给播放节点预加载并上传节拍数组。
+            self.music_play_publisher.publish(String(data=self.DANCE_SONG_PATH))
+            self.get_logger().info(
+                "节拍分析完成，请求播放: " + self.DANCE_SONG_PATH
+            )
+            return
+
+        if status.startswith("play_started:"):
+            self.set_status("DANCE")
+            # 播放节点与 beat_start 几乎同时下发，稍等再启动机械臂节拍动作，
+            # 避免固件因为节拍还没启动而直接丢弃动作请求。
+            self.arm_action_start_timer = self.create_timer(
+                ARM_ACTION_START_DELAY_SEC, self.arm_action_start_callback
+            )
+            # 10 秒后，准备收集IMU数据
+            self.collect_IMU_yaw=self.create_timer(10,self.collect_IMU_yaw)
+            return
+
+        if status.startswith("play_failed:"):
+            self.get_logger().error("音乐播放失败: " + status)
+            self.set_status("ERROR")
+
+    def arm_action_start_callback(self):
+        """延时后启动机械臂节拍动作。"""
+        self.cancel_timer("arm_action_start_timer")
+        self.publish_stm32_command("arm_action_2_bmp")
+        self.publish_stm32_command("left_led_pattern_bpm 1")
+        self.publish_stm32_command("right_led_pattern_bpm 5")
+
+    def collect_IMU_yaw(self):
+        
+        self.cancel_timer("collect_IMU_yaw")
+        self.get_logger().info("开始收集IMU数据")
+        self.publish_stm32_command("get_imu_yaw")
+        self.publish_stm32_command("flower_bpm")
+
+    def begin_to_stand_callback(self):
+        self.cancel_timer("begin_to_stand")
+        self.publish_stm32_command("set 17 500 1000")
+        self.publish_stm32_command("set 18 500 1000")
+        self.publish_stm32_command("set 19 500 1000")
+        self.publish_stm32_command("set 20 500 1000")
+        self.publish_stm32_command("init_to_half_stand")
+        # 2 秒后，让机器人转到合适角度
+        self.turn_to_correct_derection=self.create_timer(2,self.turn_to_correct_derection_callback)
+
+    def turn_to_correct_derection_callback(self):
+        self.cancel_timer("turn_to_correct_derection")
+        self.publish_stm32_command("target_yaw:"+self.yaw_before_stand)
+        self.get_logger().info("机器人开始转到合适角度"+self.yaw_before_stand)
+
+    def ready_move_left_callback(self):
+        """开始左侧移阶段：先复位光流。此函数只调用一次。"""
+        self.publish_stm32_command("left_led_pattern_bpm 3")
+        self.publish_stm32_command("right_led_pattern_bpm 0")
+        self.publish_stm32_command("long_led_bpm 1")
+        self.cancel_timer("ready_move_left")
+        self.request_center_flow_reset(self.move_to_correct_left_location_callback)
+        self.get_logger().info("清零光流")
+        self.move_to_correct_left_location = self.create_timer(0.02, self.move_to_correct_left_location_callback)
+
+    def move_to_correct_left_location_callback(self):
+        self.strattime1=time.monotonic()
+        self.cancel_timer("move_to_correct_left_location")
+        self.publish_stm32_command("move 0.18 0 1.5 2")
+        self.get_logger().info("机器人开始向左移到指定位置")
+        self.start_move_to_correct_left_location=self.create_timer(0.02,self.start_move_to_correct_left_location_callback)
+
+    def start_move_to_correct_left_location_callback(self):
+        if time.monotonic()-self.strattime1>=10:
+            self.get_logger().info("未到达指定位置，超时")
+            self.publish_stm32_command("stopmove")
+            self.cancel_timer("start_move_to_correct_left_location")
+            #开始向前移动
+            self.ready_move_forward=self.create_timer(0.02,self.ready_move_forward_callback)
+        if self.y_mm<=-50:
+            self.get_logger().info("已到达指定位置")
+            self.publish_stm32_command("stopmove")
+            self.cancel_timer("start_move_to_correct_left_location")
+            #开始向前移动
+            self.ready_move_forward=self.create_timer(0.02,self.ready_move_forward_callback)
+
+    def ready_move_forward_callback(self):
+        """开始前进阶段：先复位光流。此函数只调用一次。"""
+        self.publish_stm32_command("long_led_bpm 2")
+        self.publish_stm32_command("left_led_pattern_bpm 2")
+        self.cancel_timer("ready_move_forward")
+        self.request_center_flow_reset(self.move_forward_callback)
+        self.get_logger().info("清零光流")
+        self.move_forward=self.create_timer(0.02,self.move_forward_callback)
+            
+    def move_forward_callback(self):
+        self.strattime2=time.monotonic()
+        self.cancel_timer("move_forward")
+        self.publish_stm32_command("move 0.18 0 1.5 0")
+        self.get_logger().info("机器人开始向前移到指定位置")
+        self.start_move_forward=self.create_timer(0.02,self.start_move_forward_callback)
+        
+    def start_move_forward_callback(self):
+        if time.monotonic()-self.strattime2>=10:
+            self.get_logger().info("未到达指定位置，超时")
+            self.publish_stm32_command("stopmove")
+            self.cancel_timer("start_move_forward")
+            #开始向后移动
+            self.sit_and_dance=self.create_timer(0.02,self.sit_and_dance_callback)
+        if self.x_mm>=150:
+            self.get_logger().info("已到达指定位置")
+            self.publish_stm32_command("stopmove")
+            self.cancel_timer("start_move_forward")
+            #坐下后舞动机械臂
+            self.sit_and_dance=self.create_timer(0.02,self.sit_and_dance_callback)
+
+    def sit_and_dance_callback(self):
+        self.cancel_timer("sit_and_dance")
+        self.get_logger().info("机器人开始舞动机械臂")
+        self.publish_stm32_command("arm_action_2_bmp")
+        #向右移动
+        self.ready_move_right=self.create_timer(0.02,self.ready_move_right_callback)
+
+    def ready_move_right_callback(self):
+        """开始右侧移阶段：先复位光流。此函数只调用一次。"""
+        self.publish_stm32_command("right_led_pattern_bpm 0")
+        self.cancel_timer("ready_move_right")
+        self.request_center_flow_reset(self.move_to_correct_right_location_callback)
+        self.get_logger().info("清零光流")
+        self.move_to_correct_right_location = self.create_timer(0.02, self.move_to_correct_right_location_callback)
+
+    def move_to_correct_right_location_callback(self):
+        """向右移到指定位置。"""
+        self.strattime3=time.monotonic()
+        self.cancel_timer("move_to_correct_right_location")
+        self.publish_stm32_command("move 0.18 0 1.5 3")
+        self.get_logger().info("机器人开始向右移到指定位置")
+        self.start_move_to_correct_right_location=self.create_timer(0.02,self.start_move_to_correct_right_location_callback)
+
+    def start_move_to_correct_right_location_callback(self):
+        if time.monotonic()-self.strattime3>=10:
+            self.get_logger().info("未到达指定位置，超时")
+            self.publish_stm32_command("stopmove")
+            self.cancel_timer("start_move_to_correct_right_location")
+            #开始向后移动
+            self.ready_move_backward=self.create_timer(0.02,self.ready_move_backward_callback)
+        if self.y_mm>=150:
+            self.get_logger().info("已到达指定位置")
+            self.publish_stm32_command("stopmove")
+            self.cancel_timer("start_move_to_correct_right_location")
+            #开始向前移动
+            self.ready_move_backward=self.create_timer(0.02,self.ready_move_backward_callback)
+
+    def ready_move_backward_callback(self):
+        """开始后退阶段：先复位光流。此函数只调用一次。"""
+        self.publish_stm32_command("long_led 2")
+        self.publish_stm32_command("left_led_pattern_bpm 2")
+        self.cancel_timer("ready_move_backward")
+        self.request_center_flow_reset(self.move_backward_callback)
+        self.get_logger().info("清零光流")
+        self.move_backward=self.create_timer(0.02,self.move_backward_callback)
+
+    def move_backward_callback(self):
+        """后退移到指定位置。"""
+        self.strattime4=time.monotonic()
+        self.cancel_timer("move_backward")
+        self.publish_stm32_command("move 0.18 0 1.5 1")
+        self.get_logger().info("机器人开始向后移到指定位置")
+        self.start_move_backward=self.create_timer(0.02,self.start_move_backward_callback)
+
+    def start_move_backward_callback(self):
+        if time.monotonic()-self.strattime4>=10:
+            self.get_logger().info("未到达指定位置，超时")
+            self.publish_stm32_command("stopmove")
+            self.cancel_timer("start_move_backward")
+            #开始向左移动
+            self.ready_move_left2=self.create_timer(0.02,self.ready_move_left2_callback)
+        if self.x_mm<=-150:
+            self.get_logger().info("已到达指定位置")
+            self.publish_stm32_command("stopmove")
+            self.cancel_timer("start_move_backward")
+            #开始向左移动
+            self.ready_move_left2=self.create_timer(0.02,self.ready_move_left2_callback)
+
+    def ready_move_left2_callback(self):
+        """开始左侧移阶段：先复位光流。此函数只调用一次。"""
+        self.publish_stm32_command("left_led_pattern 3")
+        self.publish_stm32_command("right_led_pattern 0")
+        self.publish_stm32_command("long_led 1")
+        self.cancel_timer("ready_move_left2")
+        self.request_center_flow_reset(self.move_to_correct_left_location2_callback)
+        self.get_logger().info("清零光流")
+        self.move_to_correct_left_location2 = self.create_timer(0.02, self.move_to_correct_left_location2_callback)
+    
+    def move_to_correct_left_location2_callback(self):
+        """向左移到指定位置。"""
+        self.strattime5=time.monotonic()
+        self.cancel_timer("move_to_correct_left_location2")
+        self.publish_stm32_command("move 0.18 0 1.5 2")
+        self.get_logger().info("机器人开始向左移到指定位置")
+        self.start_move_to_correct_left_location2=self.create_timer(0.02,self.start_move_to_correct_left_location2_callback)
+
+    def start_move_to_correct_left_location2_callback(self):
+        if time.monotonic()-self.strattime5>=10:
+            self.get_logger().info("未到达指定位置，超时")
+            self.publish_stm32_command("stopmove")
+            self.cancel_timer("start_move_to_correct_left_location2")
+            #开始向右移动
+            self.ready_move_forward2=self.create_timer(0.02,self.ready_move_forward2_callback)
+        if self.y_mm<=-150:
+            self.get_logger().info("已到达指定位置")
+            self.publish_stm32_command("stopmove")
+            self.cancel_timer("start_move_to_correct_left_location2")
+            #开始向右移动
+            self.ready_move_forward2=self.create_timer(0.02,self.ready_move_forward2_callback)
+
+    def ready_move_forward2_callback(self):
+        """开始前进阶段：先复位光流。此函数只调用一次。"""
+        self.publish_stm32_command("long_led 2")
+        self.publish_stm32_command("left_led_pattern_bpm 1")
+        self.cancel_timer("ready_move_forward2")
+        self.request_center_flow_reset(self.move_forward2_callback)
+        self.get_logger().info("清零光流")
+        self.move_forward2=self.create_timer(0.02,self.move_forward2_callback)
+
+    def move_forward2_callback(self):
+        """前进移到指定位置。"""
+        self.strattime6=time.monotonic()
+        self.cancel_timer("move_forward2")
+        self.publish_stm32_command("move 0.18 0 1.5 0")
+        self.get_logger().info("机器人开始向前移到指定位置")
+        self.start_move_forward2=self.create_timer(0.02,self.start_move_forward2_callback)
+
+    def start_move_forward2_callback(self):
+        if time.monotonic()-self.strattime6>=10:
+            self.get_logger().info("未到达指定位置，超时")
+            self.publish_stm32_command("stopmove")
+            self.cancel_timer("start_move_forward2")
+            #开始向左移动
+            self.sit_and_dance2=self.create_timer(0.02,self.sit_and_dance2_callback)
+        if self.x_mm>=150:
+            self.get_logger().info("已到达指定位置")
+            self.publish_stm32_command("stopmove")
+            self.cancel_timer("start_move_forward2")
+            #坐下后舞动机械臂
+            self.sit_and_dance2=self.create_timer(0.02,self.sit_and_dance2_callback)
+
+    def sit_and_dance2_callback(self):
+        """坐下后舞动机械臂。"""
+        self.publish_stm32_command("left_led_pattern_bpm 3")
+        self.cancel_timer("sit_and_dance2")
+        self.get_logger().info("机器人开始舞动机械臂")
+        self.publish_stm32_command("arm_action_2_bmp")
+        self.inverted_pendulum_prepare=self.create_timer(15,self.inverted_pendulum_prepare_callback)
+
+    def inverted_pendulum_prepare_callback(self):
+        """15 秒后准备倒立摆。"""
+        self.cancel_timer("inverted_pendulum_prepare")
+        self.get_logger().info("机器人开始倒立摆")
+        self.inverted_pendulum_finish=self.create_timer(10,self.inverted_pendulum_finish_callback)
+
+    def inverted_pendulum_finish_callback(self):
+        """10 秒后完成倒立摆。"""
+        self.cancel_timer("inverted_pendulum_finish")
+        self.get_logger().info("机器人完成倒立摆")
+        self.publish_stm32_command("inverted_pendulum_finish")
+        self.publish_stm32_command("half_stand_to_init")
+
+
     '''
     *******************************************************************************************************
     循迹流程代码
@@ -516,14 +841,22 @@ class ShowManagerNode(Node):
         self.publish_stm32_command("set 17 90 1000")
         self.publish_stm32_command("set 18 380 1000")
         self.publish_stm32_command("set 20 740 1000")
+        # 5 秒后结算第一侧方向，再让机械臂转到 90° 并开始第二次统计。
         self.turn_arm_to_90 = self.create_timer(
             5, self.turn_arm_to_90_callback
         )
+        # 13 秒后开始读爱莲说
+        self.read_begin=self.create_timer(13,self.begin_read_callback)
         if not self.request_cross_vision(True):
             self.cancel_move_center_timers()
             self.set_status("ERROR")
             return
         self.set_status("MOVE_TO_CENTER")
+
+    def begin_read_callback(self):
+        self.voice_uart_cmd.publish(String(data="begin_read"))
+        self.cancel_timer("read_begin")
+        self.get_logger().info("开始读爱莲说")
 
     def turn_arm_to_90_callback(self):
         """5 秒后结算第一侧方向，再让机械臂转到 90° 并开始第二次统计。"""
@@ -669,11 +1002,12 @@ class ShowManagerNode(Node):
             self.cancel_timer("move_to_center_timer")
             self.reset_center_motion()
             self.publish_stm32_command("stopmove")
+            self.publish_stm32_command("half_stand_to_init")
             return
 
         if phase == "SIDE":
             if self.center_side_direction == "LEFT":
-                reached = self.y_mm <= -CENTER_SIDE_TARGET_MM
+                reached = self.y_mm >= CENTER_SIDE_TARGET_MM
             else:
                 reached = self.y_mm >= CENTER_SIDE_TARGET_MM
             if reached:
@@ -706,7 +1040,29 @@ class ShowManagerNode(Node):
     STM32反馈后执行的函数
     ************************************************************************************************************
     '''
+    def collect_IMU_yaw_callback(self, msg):
+        """解析 STM32 回馈的 IMU 角度，只保留数值部分。"""
+        match = re.search(r"[-+]?\d+(?:\.\d+)?", msg)
+        if match is None:
+            self.get_logger().warning("无法解析IMU角度: " + msg)
+            return
+        self.yaw_before_stand = match.group(0)
+        self.get_logger().info("当前IMU角度: " + self.yaw_before_stand)
+        # 收集IMU数据0.05秒后，开始起立
+        self.begin_to_stand = self.create_timer(0.05, self.begin_to_stand_callback)
 
+    def turn_to_correct_derection_finish_callback(self):
+        self.cancel_timer("turn_to_correct_derection")
+        self.get_logger().info("已正确方向")
+        #向左移到指定位置
+        self.ready_move_left = self.create_timer(0.02, self.ready_move_left_callback)
+
+    '''
+    ************************************************************************************************************
+    语音事件处理函数
+    ************************************************************************************************************
+    '''
+    
     def gesture_stop(self):
         """请求停止手势识别。"""
         self.request_vision(False)

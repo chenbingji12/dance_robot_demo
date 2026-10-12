@@ -28,7 +28,8 @@ class Stm32UartNode(Node):
         self.publisher = self.create_publisher(String, '/stm32/command_receive', 10)
         
         #创建接收者，接收话题为/stm32/command_publish，消息类型为String
-        self.subscriber = self.create_subscription(String, '/stm32/command_publish', self.callback, 10)
+        # 队列要足够深：节拍数组是连续快发几十条，队列太浅会被丢弃。
+        self.subscriber = self.create_subscription(String, '/stm32/command_publish', self.callback, 200)
 
         # 手柄状态也通过这个节点发送，避免另一个进程同时打开 UART7。
         self.xbox_subscriber = self.create_subscription(
