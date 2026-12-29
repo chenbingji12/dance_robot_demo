@@ -4,35 +4,21 @@
 
 ## 效果演示
 
-### 演示一：实物机器人比赛现场（完整 7 分 35 秒，分 7 段）
+### 演示一：实物机器人比赛现场（完整 7 分 35 秒）
 
-第 1 段（00:00 起）
-
-![比赛现场第1段](docs/part1.gif)
-
-第 2 段（01:05 起）
-
-![比赛现场第2段](docs/part2.gif)
-
-第 3 段（02:10 起）
-
-![比赛现场第3段](docs/part3.gif)
-
-第 4 段（03:15 起）
-
-![比赛现场第4段](docs/part4.gif)
-
-第 5 段（04:20 起）
-
-![比赛现场第5段](docs/part5.gif)
-
-第 6 段（05:25 起）
-
-![比赛现场第6段](docs/part6.gif)
-
-第 7 段（06:30 起）
-
-![比赛现场第7段](docs/part7.gif)
+<table>
+<tr>
+<td><img src="docs/part1.gif" width="150"></td>
+<td><img src="docs/part2.gif" width="150"></td>
+<td><img src="docs/part3.gif" width="150"></td>
+<td><img src="docs/part4.gif" width="150"></td>
+</tr>
+<tr>
+<td><img src="docs/part5.gif" width="150"></td>
+<td><img src="docs/part6.gif" width="150"></td>
+<td><img src="docs/part7.gif" width="150"></td>
+</tr>
+</table>
 
 ### 演示二：Webots 仿真环境
 
